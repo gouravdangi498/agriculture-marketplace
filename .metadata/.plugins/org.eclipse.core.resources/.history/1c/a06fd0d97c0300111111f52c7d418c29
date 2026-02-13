@@ -1,0 +1,34 @@
+package com.agri.repository;
+
+import com.agri.entity.MandiPrice;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.stereotype.Repository;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Optional;
+
+@Repository
+public interface MandiPriceRepository extends JpaRepository<MandiPrice, Long> {
+    
+    List<MandiPrice> findByCropName(String cropName);
+    
+    List<MandiPrice> findByMandiName(String mandiName);
+    
+    List<MandiPrice> findByState(String state);
+    
+    List<MandiPrice> findByCropNameAndState(String cropName, String state);
+    
+    Optional<MandiPrice> findByCropNameAndMandiName(String cropName, String mandiName);
+    
+    @Query("SELECT mp FROM MandiPrice mp WHERE mp.cropName = ?1 ORDER BY mp.priceDate DESC")
+    List<MandiPrice> findLatestPricesByCropName(String cropName);
+    
+    @Query("SELECT DISTINCT mp.cropName FROM MandiPrice mp")
+    List<String> findDistinctCropNames();
+    
+    @Query("SELECT DISTINCT mp.mandiName FROM MandiPrice mp WHERE mp.state = ?1")
+    List<String> findMandisByState(String state);
+    
+    List<MandiPrice> findByPriceDate(LocalDate date);
+}

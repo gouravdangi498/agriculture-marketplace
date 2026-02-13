@@ -1,0 +1,68 @@
+// ChatController.java
+package com.agri.controller;
+
+import com.agri.dto.*;
+import com.agri.service.ChatService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/chat")
+@CrossOrigin(origins = "*")
+public class ChatController {
+
+    @Autowired
+    private ChatService chatService;
+
+    // Get all conversations for current user
+    @GetMapping("/conversations")
+    public ResponseEntity<List<ConversationDTO>> getConversations(
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.getUserConversations(token));
+    }
+
+    // Get messages for a conversation
+    @GetMapping("/messages/{conversationId}")
+    public ResponseEntity<List<MessageDTO>> getMessages(
+            @PathVariable Long conversationId,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "50") int size,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.getMessages(conversationId, page, size, token));
+    }
+
+    // Send a message
+    @PostMapping("/messages")
+    public ResponseEntity<MessageDTO> sendMessage(
+            @RequestBody SendMessageRequest request,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.sendMessage(request, token));
+    }
+
+    // Start new conversation
+    @PostMapping("/conversations")
+    public ResponseEntity<ConversationDTO> startConversation(
+            @RequestBody StartConversationRequest request,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.startConversation(request, token));
+    }
+
+    // Mark conversation as read
+    @PutMapping("/conversations/{conversationId}/read")
+    public ResponseEntity<ApiResponse> markAsRead(
+            @PathVariable Long conversationId,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.markConversationAsRead(conversationId, token));
+    }
+
+    // Delete conversation
+    @DeleteMapping("/conversations/{conversationId}")
+    public ResponseEntity<ApiResponse> deleteConversation(
+            @PathVariable Long conversationId,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(chatService.deleteConversation(conversationId, token));
+    }
+}

@@ -1,0 +1,13 @@
+package com.farmer;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BackendFarmerApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(BackendFarmerApplication.class, args);
+	}
+
+}

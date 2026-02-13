@@ -1,0 +1,12 @@
+package com.agri.dto;
+
+import lombok.*;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class PriceAlertRequest {
+    private String cropType;
+    private Double targetPrice;
+    private String condition;  // ABOVE or BELOW
+}

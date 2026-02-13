@@ -1,0 +1,48 @@
+package com.agri.entity;
+
+import jakarta.persistence.*;
+import lombok.*;
+import java.time.LocalDate;
+
+@Entity
+@Table(name = "mandi_prices")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class MandiPrice {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "mandi_id", nullable = false)
+    private Mandi mandi;
+
+    @Column(name = "crop_type", nullable = false)
+    private String cropType;
+
+    @Column(name = "current_price", nullable = false)
+    private Double currentPrice;
+
+    @Column(name = "previous_price")
+    private Double previousPrice;
+
+    @Column(name = "min_price")
+    private Double minPrice;
+
+    @Column(name = "max_price")
+    private Double maxPrice;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "demand_level")
+    private DemandLevel demandLevel = DemandLevel.MEDIUM;
+
+    @Column(name = "price_date", nullable = false)
+    private LocalDate priceDate;
+
+    public enum DemandLevel {
+        HIGH, MEDIUM, LOW
+    }
+}

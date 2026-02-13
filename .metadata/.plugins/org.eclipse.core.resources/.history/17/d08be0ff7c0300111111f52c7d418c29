@@ -1,0 +1,20 @@
+package com.agri.dto;
+
+import lombok.*;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class MandiPriceDTO {
+    private Long id;
+    private String mandiName;
+    private String location;
+    private String cropType;
+    private Double currentPrice;
+    private Double previousPrice;
+    private Double minPrice;
+    private Double maxPrice;
+    private String demand;  // HIGH, MEDIUM, LOW
+    private String priceDate;
+}

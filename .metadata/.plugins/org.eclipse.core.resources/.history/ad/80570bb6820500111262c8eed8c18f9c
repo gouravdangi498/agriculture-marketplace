@@ -1,0 +1,256 @@
+package com.agri.service;
+
+import com.agri.dto.*;
+import com.agri.entity.*;
+import com.agri.repository.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.domain.*;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+public class ChatService {
+
+    @Autowired
+    private ConversationRepository conversationRepository;
+
+    @Autowired
+    private MessageRepository messageRepository;
+
+    @Autowired
+    private UserRepository userRepository;
+
+    @Autowired
+    private JwtService jwtService;
+
+    // ==========================================
+    // GET USER CONVERSATIONS
+    // ==========================================
+    public List<ConversationDTO> getUserConversations(String token) {
+        Long userId = extractUserId(token);
+        
+        List<Conversation> conversations = conversationRepository
+            .findByParticipantIdOrderByLastMessageTimeDesc(userId);
+        
+        return conversations.stream()
+            .map(conv -> convertToConversationDTO(conv, userId))
+            .collect(Collectors.toList());
+    }
+
+    // ==========================================
+    // GET MESSAGES
+    // ==========================================
+    public List<MessageDTO> getMessages(Long conversationId, int page, int size, String token) {
+        Long userId = extractUserId(token);
+        
+        // Verify user is participant
+        Conversation conversation = conversationRepository.findById(conversationId)
+            .orElseThrow(() -> new RuntimeException("Conversation not found"));
+        
+        if (!isParticipant(conversation, userId)) {
+            throw new RuntimeException("Unauthorized access to conversation");
+        }
+        
+        Pageable pageable = PageRequest.of(page, size, Sort.by("createdAt").descending());
+        Page<Message> messagesPage = messageRepository.findByConversationId(conversationId, pageable);
+        
+        List<MessageDTO> messages = messagesPage.getContent().stream()
+            .map(this::convertToMessageDTO)
+            .collect(Collectors.toList());
+        
+        // Reverse to show oldest first
+        Collections.reverse(messages);
+        return messages;
+    }
+
+    // ==========================================
+    // SEND MESSAGE
+    // ==========================================
+    public MessageDTO sendMessage(SendMessageRequest request, String token) {
+        Long senderId = extractUserId(token);
+        
+        Conversation conversation = conversationRepository.findById(request.getConversationId())
+            .orElseThrow(() -> new RuntimeException("Conversation not found"));
+        
+        if (!isParticipant(conversation, senderId)) {
+            throw new RuntimeException("Unauthorized");
+        }
+        
+        // Create message
+        Message message = Message.builder()
+            .conversation(conversation)
+            .senderId(senderId)
+            .receiverId(request.getReceiverId())
+            .content(request.getContent())
+            .messageType(request.getMessageType() != null ? request.getMessageType() : "TEXT")
+            .isRead(false)
+            .createdAt(LocalDateTime.now())
+            .build();
+        
+        message = messageRepository.save(message);
+        
+        // Update conversation
+        conversation.setLastMessage(request.getContent());
+        conversation.setLastMessageTime(LocalDateTime.now());
+        conversationRepository.save(conversation);
+        
+        return convertToMessageDTO(message);
+    }
+
+    // ==========================================
+    // START CONVERSATION
+    // ==========================================
+    public ConversationDTO startConversation(StartConversationRequest request, String token) {
+        Long userId = extractUserId(token);
+        
+        // Check if conversation already exists
+        Optional<Conversation> existing = conversationRepository
+            .findByParticipants(userId, request.getOtherUserId());
+        
+        if (existing.isPresent()) {
+            return convertToConversationDTO(existing.get(), userId);
+        }
+        
+        // Create new conversation
+        Conversation conversation = Conversation.builder()
+            .participant1Id(userId)
+            .participant2Id(request.getOtherUserId())
+            .relatedCropId(request.getCropId())
+            .createdAt(LocalDateTime.now())
+            .lastMessageTime(LocalDateTime.now())
+            .build();
+        
+        conversation = conversationRepository.save(conversation);
+        
+        // Send initial message if provided
+        if (request.getInitialMessage() != null && !request.getInitialMessage().isEmpty()) {
+            Message message = Message.builder()
+                .conversation(conversation)
+                .senderId(userId)
+                .receiverId(request.getOtherUserId())
+                .content(request.getInitialMessage())
+                .messageType("TEXT")
+                .isRead(false)
+                .createdAt(LocalDateTime.now())
+                .build();
+            
+            messageRepository.save(message);
+            
+            conversation.setLastMessage(request.getInitialMessage());
+            conversationRepository.save(conversation);
+        }
+        
+        return convertToConversationDTO(conversation, userId);
+    }
+
+    // ==========================================
+    // MARK CONVERSATION AS READ
+    // ==========================================
+    public ApiResponse markConversationAsRead(Long conversationId, String token) {
+        Long userId = extractUserId(token);
+        
+        Conversation conversation = conversationRepository.findById(conversationId)
+            .orElseThrow(() -> new RuntimeException("Conversation not found"));
+        
+        if (!isParticipant(conversation, userId)) {
+            throw new RuntimeException("Unauthorized");
+        }
+        
+        // Mark all unread messages as read
+        messageRepository.markMessagesAsRead(conversationId, userId, LocalDateTime.now());
+        
+        return new ApiResponse(true, "Messages marked as read");
+    }
+
+    // ==========================================
+    // DELETE CONVERSATION
+    // ==========================================
+    public ApiResponse deleteConversation(Long conversationId, String token) {
+        Long userId = extractUserId(token);
+        
+        Conversation conversation = conversationRepository.findById(conversationId)
+            .orElseThrow(() -> new RuntimeException("Conversation not found"));
+        
+        if (!isParticipant(conversation, userId)) {
+            throw new RuntimeException("Unauthorized");
+        }
+        
+        // Soft delete - just hide from user
+        if (userId.equals(conversation.getParticipant1Id())) {
+            conversation.setDeletedByParticipant1(true);
+        } else {
+            conversation.setDeletedByParticipant2(true);
+        }
+        
+        conversationRepository.save(conversation);
+        
+        return new ApiResponse(true, "Conversation deleted");
+    }
+
+    // ==========================================
+    // GET UNREAD MESSAGE COUNT ✅ THIS WAS MISSING
+    // ==========================================
+    public Integer getUnreadMessageCount(String token) {
+        Long userId = extractUserId(token);
+        return messageRepository.countUnreadMessagesForUser(userId);
+    }
+
+    // ==========================================
+    // HELPER METHODS
+    // ==========================================
+
+    private Long extractUserId(String token) {
+        String cleanToken = token.replace("Bearer ", "");
+        return jwtService.extractUserId(cleanToken);
+    }
+
+    private boolean isParticipant(Conversation conversation, Long userId) {
+        return conversation.getParticipant1Id().equals(userId) || 
+               conversation.getParticipant2Id().equals(userId);
+    }
+
+    private ConversationDTO convertToConversationDTO(Conversation conv, Long currentUserId) {
+        Long otherUserId = conv.getParticipant1Id().equals(currentUserId) 
+            ? conv.getParticipant2Id() 
+            : conv.getParticipant1Id();
+        
+        User otherUser = userRepository.findById(otherUserId).orElse(null);
+        
+        Integer unreadCount = messageRepository.countUnreadMessages(conv.getId(), currentUserId);
+        
+        return ConversationDTO.builder()
+            .id(conv.getId())
+            .currentUserId(currentUserId)
+            .otherUserId(otherUserId)
+            .otherUserName(otherUser != null ? otherUser.getName() : "Unknown")
+            .otherUserAvatar(otherUser != null ? otherUser.getProfileImage() : null)
+            .isOnline(false) // Can implement online status later
+            .lastMessage(conv.getLastMessage())
+            .lastMessageTime(conv.getLastMessageTime())
+            .unreadCount(unreadCount != null ? unreadCount : 0)
+            .relatedCropId(conv.getRelatedCropId())
+            .build();
+    }
+
+    private MessageDTO convertToMessageDTO(Message msg) {
+        User sender = userRepository.findById(msg.getSenderId()).orElse(null);
+        User receiver = userRepository.findById(msg.getReceiverId()).orElse(null);
+        
+        return MessageDTO.builder()
+            .id(msg.getId())
+            .conversationId(msg.getConversation().getId())
+            .senderId(msg.getSenderId())
+            .senderName(sender != null ? sender.getName() : "Unknown")
+            .receiverId(msg.getReceiverId())
+            .receiverName(receiver != null ? receiver.getName() : "Unknown")
+            .content(msg.getContent())
+            .messageType(msg.getMessageType())
+            .isRead(msg.getIsRead())
+            .createdAt(msg.getCreatedAt())
+            .readAt(msg.getReadAt())
+            .build();
+    }
+}

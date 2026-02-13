@@ -1,0 +1,85 @@
+package com.agrimarket.controller;
+
+import com.agrimarket.dto.*;
+import com.agrimarket.service.MandiPriceService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api/mandi")
+@CrossOrigin(origins = "*")
+public class MandiPriceController {
+
+    @Autowired
+    private MandiPriceService mandiPriceService;
+
+    /**
+     * Get today's prices for all crops
+     */
+    @GetMapping("/prices/today")
+    public ResponseEntity<List<MandiPriceDTO>> getTodayPrices() {
+        return ResponseEntity.ok(mandiPriceService.getTodayPrices());
+    }
+
+    /**
+     * Get price history for specific crop
+     */
+    @GetMapping("/prices/history/{cropType}")
+    public ResponseEntity<List<PriceHistoryDTO>> getPriceHistory(
+            @PathVariable String cropType,
+            @RequestParam(defaultValue = "7") int days) {
+        return ResponseEntity.ok(mandiPriceService.getPriceHistory(cropType, days));
+    }
+
+    /**
+     * Get nearby mandis based on farmer location
+     */
+    @GetMapping("/nearby")
+    public ResponseEntity<List<NearbyMandiDTO>> getNearbyMandis(
+            @RequestParam(required = false) Double latitude,
+            @RequestParam(required = false) Double longitude,
+            @RequestParam(defaultValue = "50") int radiusKm) {
+        return ResponseEntity.ok(mandiPriceService.getNearbyMandis(latitude, longitude, radiusKm));
+    }
+
+    /**
+     * Get price comparison across mandis
+     */
+    @GetMapping("/prices/compare/{cropType}")
+    public ResponseEntity<List<MandiComparisonDTO>> comparePrices(
+            @PathVariable String cropType) {
+        return ResponseEntity.ok(mandiPriceService.comparePricesAcrossMandis(cropType));
+    }
+
+    /**
+     * Set price alert
+     */
+    @PostMapping("/alerts")
+    public ResponseEntity<ApiResponse> setPriceAlert(
+            @RequestBody PriceAlertRequest request,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(mandiPriceService.createPriceAlert(request, token));
+    }
+
+    /**
+     * Get farmer's price alerts
+     */
+    @GetMapping("/alerts")
+    public ResponseEntity<List<PriceAlertDTO>> getMyAlerts(
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(mandiPriceService.getFarmerAlerts(token));
+    }
+
+    /**
+     * Delete price alert
+     */
+    @DeleteMapping("/alerts/{alertId}")
+    public ResponseEntity<ApiResponse> deleteAlert(
+            @PathVariable Long alertId,
+            @RequestHeader("Authorization") String token) {
+        return ResponseEntity.ok(mandiPriceService.deleteAlert(alertId, token));
+    }
+}

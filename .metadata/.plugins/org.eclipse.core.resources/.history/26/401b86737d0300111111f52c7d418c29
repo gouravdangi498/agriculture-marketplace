@@ -1,0 +1,267 @@
+package com.agrimarket.service;
+
+import com.agrimarket.dto.*;
+import com.agrimarket.entity.*;
+import com.agrimarket.repository.*;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+public class MandiPriceService {
+
+    @Autowired
+    private MandiPriceRepository mandiPriceRepository;
+
+    @Autowired
+    private MandiRepository mandiRepository;
+
+    @Autowired
+    private PriceAlertRepository priceAlertRepository;
+
+    @Autowired
+    private JwtService jwtService;
+
+    /**
+     * Get today's prices for all crops and mandis
+     */
+    public List<MandiPriceDTO> getTodayPrices() {
+        LocalDate today = LocalDate.now();
+        List<MandiPrice> prices = mandiPriceRepository.findByPriceDate(today);
+
+        // If no prices for today, get latest available prices
+        if (prices.isEmpty()) {
+            prices = getLatestPrices();
+        }
+
+        return prices.stream()
+                .map(this::convertToDTO)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Get price history for specific crop
+     */
+    public List<PriceHistoryDTO> getPriceHistory(String cropType, int days) {
+        LocalDate startDate = LocalDate.now().minusDays(days);
+        List<MandiPrice> history = mandiPriceRepository
+                .findByCropTypeAndPriceDateAfterOrderByPriceDateAsc(cropType, startDate);
+
+        // Group by date and calculate average
+        Map<LocalDate, Double> avgPriceByDate = history.stream()
+                .collect(Collectors.groupingBy(
+                        MandiPrice::getPriceDate,
+                        Collectors.averagingDouble(MandiPrice::getCurrentPrice)
+                ));
+
+        return avgPriceByDate.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .map(entry -> PriceHistoryDTO.builder()
+                        .date(entry.getKey().toString())
+                        .price(Math.round(entry.getValue() * 100.0) / 100.0)
+                        .build())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Get nearby mandis based on farmer location
+     */
+    public List<NearbyMandiDTO> getNearbyMandis(Double latitude, Double longitude, int radiusKm) {
+        List<Mandi> allMandis = mandiRepository.findByIsActiveTrue();
+
+        // If no location provided, return all mandis
+        if (latitude == null || longitude == null) {
+            return allMandis.stream()
+                    .map(this::convertToNearbyDTO)
+                    .collect(Collectors.toList());
+        }
+
+        // Calculate distance and filter
+        return allMandis.stream()
+                .map(mandi -> {
+                    double distance = calculateDistance(latitude, longitude,
+                            mandi.getLatitude(), mandi.getLongitude());
+                    NearbyMandiDTO dto = convertToNearbyDTO(mandi);
+                    dto.setDistance(Math.round(distance * 10.0) / 10.0);
+                    return dto;
+                })
+                .filter(dto -> dto.getDistance() <= radiusKm)
+                .sorted(Comparator.comparingDouble(NearbyMandiDTO::getDistance))
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Compare prices across mandis for a specific crop
+     */
+    public List<MandiComparisonDTO> comparePricesAcrossMandis(String cropType) {
+        LocalDate today = LocalDate.now();
+        List<MandiPrice> prices = mandiPriceRepository.findByCropTypeAndPriceDate(cropType, today);
+
+        // If no prices for today, try yesterday
+        if (prices.isEmpty()) {
+            prices = mandiPriceRepository.findByCropTypeAndPriceDate(cropType, today.minusDays(1));
+        }
+
+        return prices.stream()
+                .map(price -> MandiComparisonDTO.builder()
+                        .mandiName(price.getMandi().getName())
+                        .location(price.getMandi().getLocation())
+                        .currentPrice(price.getCurrentPrice())
+                        .minPrice(price.getMinPrice())
+                        .maxPrice(price.getMaxPrice())
+                        .demand(price.getDemandLevel().toString())
+                        .build())
+                .sorted(Comparator.comparingDouble(MandiComparisonDTO::getCurrentPrice).reversed())
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Create a new price alert
+     */
+    public ApiResponse createPriceAlert(PriceAlertRequest request, String token) {
+        try {
+            Long farmerId = jwtService.extractUserId(token.replace("Bearer ", ""));
+
+            PriceAlert alert = PriceAlert.builder()
+                    .farmerId(farmerId)
+                    .cropType(request.getCropType())
+                    .targetPrice(request.getTargetPrice())
+                    .condition(request.getCondition())
+                    .active(true)
+                    .createdAt(LocalDateTime.now())
+                    .build();
+
+            priceAlertRepository.save(alert);
+
+            return new ApiResponse(true, "Price alert created successfully!");
+        } catch (Exception e) {
+            return new ApiResponse(false, "Failed to create price alert: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Get farmer's price alerts
+     */
+    public List<PriceAlertDTO> getFarmerAlerts(String token) {
+        Long farmerId = jwtService.extractUserId(token.replace("Bearer ", ""));
+        List<PriceAlert> alerts = priceAlertRepository.findByFarmerIdAndActiveTrue(farmerId);
+
+        return alerts.stream()
+                .map(this::convertToAlertDTO)
+                .collect(Collectors.toList());
+    }
+
+    /**
+     * Delete a price alert
+     */
+    public ApiResponse deleteAlert(Long alertId, String token) {
+        try {
+            Long farmerId = jwtService.extractUserId(token.replace("Bearer ", ""));
+
+            PriceAlert alert = priceAlertRepository.findById(alertId)
+                    .orElseThrow(() -> new RuntimeException("Alert not found"));
+
+            if (!alert.getFarmerId().equals(farmerId)) {
+                return new ApiResponse(false, "Unauthorized to delete this alert");
+            }
+
+            priceAlertRepository.delete(alert);
+            return new ApiResponse(true, "Alert deleted successfully!");
+        } catch (Exception e) {
+            return new ApiResponse(false, "Failed to delete alert: " + e.getMessage());
+        }
+    }
+
+    // ============ HELPER METHODS ============
+
+    /**
+     * Get latest available prices when today's prices not available
+     */
+    private List<MandiPrice> getLatestPrices() {
+        List<Mandi> mandis = mandiRepository.findByIsActiveTrue();
+        List<MandiPrice> latestPrices = new ArrayList<>();
+
+        for (Mandi mandi : mandis) {
+            MandiPrice latestPrice = mandiPriceRepository.findTopByMandiIdOrderByPriceDateDesc(mandi.getId());
+            if (latestPrice != null) {
+                latestPrices.add(latestPrice);
+            }
+        }
+
+        return latestPrices;
+    }
+
+    /**
+     * Calculate distance between two coordinates using Haversine formula
+     */
+    private double calculateDistance(double lat1, double lon1, double lat2, double lon2) {
+        if (lat2 == 0 || lon2 == 0) return Double.MAX_VALUE;
+
+        final int R = 6371; // Earth's radius in kilometers
+
+        double latDistance = Math.toRadians(lat2 - lat1);
+        double lonDistance = Math.toRadians(lon2 - lon1);
+        double a = Math.sin(latDistance / 2) * Math.sin(latDistance / 2)
+                + Math.cos(Math.toRadians(lat1)) * Math.cos(Math.toRadians(lat2))
+                * Math.sin(lonDistance / 2) * Math.sin(lonDistance / 2);
+        double c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+
+        return R * c;
+    }
+
+    /**
+     * Convert MandiPrice entity to DTO
+     */
+    private MandiPriceDTO convertToDTO(MandiPrice price) {
+        return MandiPriceDTO.builder()
+                .id(price.getId())
+                .mandiName(price.getMandi().getName())
+                .location(price.getMandi().getLocation())
+                .cropType(price.getCropType())
+                .currentPrice(price.getCurrentPrice())
+                .previousPrice(price.getPreviousPrice())
+                .minPrice(price.getMinPrice())
+                .maxPrice(price.getMaxPrice())
+                .demand(price.getDemandLevel().toString())
+                .priceDate(price.getPriceDate().toString())
+                .build();
+    }
+
+    /**
+     * Convert Mandi entity to NearbyMandiDTO
+     */
+    private NearbyMandiDTO convertToNearbyDTO(Mandi mandi) {
+        // Get latest price for this mandi
+        MandiPrice latestPrice = mandiPriceRepository.findTopByMandiIdOrderByPriceDateDesc(mandi.getId());
+
+        return NearbyMandiDTO.builder()
+                .id(mandi.getId())
+                .name(mandi.getName())
+                .address(mandi.getAddress())
+                .location(mandi.getLocation())
+                .price(latestPrice != null ? latestPrice.getCurrentPrice() : 0.0)
+                .demand(latestPrice != null ? latestPrice.getDemandLevel().toString() : "N/A")
+                .latitude(mandi.getLatitude())
+                .longitude(mandi.getLongitude())
+                .distance(0.0) // Will be set later if coordinates provided
+                .build();
+    }
+
+    /**
+     * Convert PriceAlert entity to DTO
+     */
+    private PriceAlertDTO convertToAlertDTO(PriceAlert alert) {
+        return PriceAlertDTO.builder()
+                .id(alert.getId())
+                .cropType(alert.getCropType())
+                .targetPrice(alert.getTargetPrice())
+                .condition(alert.getCondition())
+                .createdAt(alert.getCreatedAt().toString())
+                .isActive(alert.getActive())
+                .build();
+    }
+}

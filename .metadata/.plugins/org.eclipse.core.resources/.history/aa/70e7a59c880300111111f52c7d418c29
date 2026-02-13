@@ -1,0 +1,35 @@
+package com.agrimarket.entity;
+
+import jakarta.persistence.*;
+import lombok.*;
+import java.time.LocalDateTime;
+
+@Entity
+@Table(name = "messages")
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class Message {
+    
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+    
+    @ManyToOne
+    @JoinColumn(name = "conversation_id")
+    private Conversation conversation;
+    
+    private Long senderId;
+    private Long receiverId;
+    
+    @Column(columnDefinition = "TEXT")
+    private String content;
+    
+    @Enumerated(EnumType.STRING)
+    private MessageType messageType;
+    
+    private Boolean isRead = false;
+    private LocalDateTime createdAt;
+    private LocalDateTime readAt;
+}

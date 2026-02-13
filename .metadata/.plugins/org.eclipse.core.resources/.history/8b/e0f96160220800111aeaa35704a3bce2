@@ -1,0 +1,5 @@
+package com.agri.config;
+
+public class RestTemplateConfig {
+
+}

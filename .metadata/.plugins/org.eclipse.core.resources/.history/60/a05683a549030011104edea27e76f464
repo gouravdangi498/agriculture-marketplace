@@ -1,0 +1,5 @@
+package com.agri.repository;
+
+public class NotificationRepository {
+
+}

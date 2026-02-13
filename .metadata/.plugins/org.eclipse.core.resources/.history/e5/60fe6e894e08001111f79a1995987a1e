@@ -1,0 +1,478 @@
+package com.agri.service;
+
+import com.agri.dto.*;
+import com.agri.entity.*;
+import com.agri.repository.*;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.*;
+import java.util.stream.Collectors;
+
+@Service
+@Slf4j
+public class PricePredictionService {
+
+    @Autowired
+    private PricePredictionRepository predictionRepository;
+
+    @Autowired
+    private MandiPriceRepository mandiPriceRepository;
+
+    @Autowired
+    private RestTemplate restTemplate;
+
+    @Value("${ai.service.url:http://localhost:5000}")
+    private String aiServiceUrl;
+
+    // ============================================
+    // PREDICT FUTURE PRICES
+    // ============================================
+    public PricePredictionSummary predictPrices(PricePredictionRequest request) {
+        try {
+            String cropName = request.getCropName();
+            int days = request.getDays() != null ? request.getDays() : 7;
+
+            // Step 1: Get historical price data (last 30 days)
+            List<PriceHistoryDTO> historicalData = getHistoricalPriceData(cropName, 30);
+
+            if (historicalData.isEmpty()) {
+                throw new RuntimeException("No historical data available for " + cropName);
+            }
+
+            // Step 2: Call AI Service for prediction
+            AIPredictionResponse aiResponse = callAIService(cropName, historicalData, days);
+
+            if (!aiResponse.isSuccess()) {
+                throw new RuntimeException("AI prediction failed: " + aiResponse.getMessage());
+            }
+
+            // Step 3: Save predictions to database
+            List<PricePredictionDTO> predictions = savePredictions(cropName, aiResponse);
+
+            // Step 4: Calculate summary and recommendation
+            return generateSummary(cropName, predictions, aiResponse);
+
+        } catch (Exception e) {
+            log.error("Error predicting prices for {}: {}", request.getCropName(), e.getMessage());
+            // Return fallback simple prediction
+            return generateFallbackPrediction(request);
+        }
+    }
+
+    // ============================================
+    // GET PREDICTION HISTORY
+    // ============================================
+    public List<PricePredictionDTO> getPredictionHistory(String cropName, int days) {
+        LocalDate startDate = LocalDate.now();
+        LocalDate endDate = startDate.plusDays(days);
+
+        List<PricePrediction> predictions = predictionRepository
+                .findByCropNameAndPredictionDateBetween(cropName, startDate, endDate);
+
+        return predictions.stream()
+                .map(this::convertToDTO)
+                .collect(Collectors.toList());
+    }
+
+    // ============================================
+    // GET LATEST PREDICTION
+    // ============================================
+    public PricePredictionSummary getLatestPrediction(String cropName) {
+        Optional<PricePrediction> latest = predictionRepository
+                .findFirstByCropNameOrderByPredictionDateDesc(cropName);
+
+        if (latest.isEmpty()) {
+            // Generate new prediction if none exists
+            return predictPrices(PricePredictionRequest.builder()
+                    .cropName(cropName)
+                    .days(7)
+                    .build());
+        }
+
+        // Get all upcoming predictions
+        List<PricePrediction> upcomingPredictions = predictionRepository
+                .getUpcomingPredictions(cropName, LocalDate.now());
+
+        List<PricePredictionDTO> predictionDTOs = upcomingPredictions.stream()
+                .map(this::convertToDTO)
+                .collect(Collectors.toList());
+
+        // Generate summary
+        return generateSummaryFromExisting(cropName, predictionDTOs);
+    }
+
+    // ============================================
+    // HELPER METHODS
+    // ============================================
+
+    /**
+     * Get historical price data for AI model
+     */
+    private List<PriceHistoryDTO> getHistoricalPriceData(String cropName, int days) {
+        LocalDate startDate = LocalDate.now().minusDays(days);
+        List<MandiPrice> prices = mandiPriceRepository
+                .findByCropNameAndPriceDateAfterOrderByPriceDateAsc(cropName, startDate);
+
+        // Group by date and calculate average
+        Map<LocalDate, DoubleSummaryStatistics> statsByDate = prices.stream()
+                .collect(Collectors.groupingBy(
+                        MandiPrice::getPriceDate,
+                        Collectors.summarizingDouble(MandiPrice::getModalPrice)
+                ));
+
+        Map<LocalDate, Double> minPriceByDate = prices.stream()
+                .collect(Collectors.groupingBy(
+                        MandiPrice::getPriceDate,
+                        Collectors.averagingDouble(MandiPrice::getMinimumPrice)
+                ));
+
+        Map<LocalDate, Double> maxPriceByDate = prices.stream()
+                .collect(Collectors.groupingBy(
+                        MandiPrice::getPriceDate,
+                        Collectors.averagingDouble(MandiPrice::getMaximumPrice)
+                ));
+
+        return statsByDate.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .map(entry -> PriceHistoryDTO.builder()
+                        .date(entry.getKey().toString())
+                        .price(Math.round(entry.getValue().getAverage() * 100.0) / 100.0)
+                        .minPrice(Math.round(minPriceByDate.get(entry.getKey()) * 100.0) / 100.0)
+                        .maxPrice(Math.round(maxPriceByDate.get(entry.getKey()) * 100.0) / 100.0)
+                        .build())
+                .collect(Collectors.toList());
+    }
+  
+    /**
+     * Call Python AI Service for prediction
+     */
+    private AIPredictionResponse callAIService(String cropName, 
+                                               List<PriceHistoryDTO> historicalData, 
+                                               int days) {
+        try {
+            // Prepare request
+            List<HistoricalPriceData> priceData = historicalData.stream()
+                    .map(h -> HistoricalPriceData.builder()
+                            .date(h.getDate())
+                            .price(h.getPrice())
+                            .minPrice(h.getMinPrice())
+                            .maxPrice(h.getMaxPrice())
+                            .build())
+                    .collect(Collectors.toList());
+
+            AIPredictionRequest request = AIPredictionRequest.builder()
+                    .cropName(cropName)
+                    .historicalPrices(priceData)
+                    .forecastDays(days)
+                    .build();
+
+            // Call AI service
+            String url = aiServiceUrl + "/predict";
+            AIPredictionResponse response = restTemplate.postForObject(
+                    url, 
+                    request, 
+                    AIPredictionResponse.class
+            );
+
+            return response != null ? response : getFallbackAIResponse(cropName, historicalData, days);
+
+        } catch (Exception e) {
+            log.error("Error calling AI service: {}", e.getMessage());
+            // Return simple linear prediction as fallback
+            return getFallbackAIResponse(cropName, historicalData, days);
+        }
+    }
+
+    /**
+     * Fallback AI response using simple linear regression
+     */
+    private AIPredictionResponse getFallbackAIResponse(String cropName, 
+                                                       List<PriceHistoryDTO> historicalData, 
+                                                       int days) {
+        if (historicalData.isEmpty()) {
+            return AIPredictionResponse.builder()
+                    .success(false)
+                    .message("No historical data")
+                    .predictions(new ArrayList<>())
+                    .build();
+        }
+
+        // Calculate simple moving average and trend
+        double avgPrice = historicalData.stream()
+                .mapToDouble(PriceHistoryDTO::getPrice)
+                .average()
+                .orElse(0.0);
+
+        // Calculate trend (simple linear regression)
+        double trend = calculateTrend(historicalData);
+
+        List<FuturePricePoint> predictions = new ArrayList<>();
+        LocalDate currentDate = LocalDate.now();
+
+        for (int i = 1; i <= days; i++) {
+            double predictedPrice = avgPrice + (trend * i);
+            predictions.add(FuturePricePoint.builder()
+                    .date(currentDate.plusDays(i).toString())
+                    .predictedPrice(Math.round(predictedPrice * 100.0) / 100.0)
+                    .lowerBound(Math.round((predictedPrice * 0.95) * 100.0) / 100.0)
+                    .upperBound(Math.round((predictedPrice * 1.05) * 100.0) / 100.0)
+                    .build());
+        }
+
+        String trendDirection = trend > 0 ? "UPWARD" : trend < 0 ? "DOWNWARD" : "STABLE";
+
+        return AIPredictionResponse.builder()
+                .success(true)
+                .message("Fallback prediction using linear regression")
+                .predictions(predictions)
+                .confidence(65.0) // Lower confidence for fallback
+                .trend(trendDirection)
+                .build();
+    }
+
+    /**
+     * Calculate price trend (simple slope)
+     */
+    private double calculateTrend(List<PriceHistoryDTO> data) {
+        if (data.size() < 2) return 0.0;
+
+        int n = data.size();
+        double sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+
+        for (int i = 0; i < n; i++) {
+            double x = i;
+            double y = data.get(i).getPrice();
+            sumX += x;
+            sumY += y;
+            sumXY += x * y;
+            sumX2 += x * x;
+        }
+
+        double slope = (n * sumXY - sumX * sumY) / (n * sumX2 - sumX * sumX);
+        return slope;
+    }
+
+    /**
+     * Save AI predictions to database
+     */
+    private List<PricePredictionDTO> savePredictions(String cropName, AIPredictionResponse aiResponse) {
+        List<PricePredictionDTO> dtos = new ArrayList<>();
+
+        // Get current price
+        Double currentPrice = getCurrentPrice(cropName);
+
+        for (FuturePricePoint point : aiResponse.getPredictions()) {
+            LocalDate predDate = LocalDate.parse(point.getDate());
+
+            // Check if prediction already exists
+            if (predictionRepository.existsByCropNameAndPredictionDate(cropName, predDate)) {
+                continue; // Skip if exists
+            }
+
+            double priceChange = currentPrice > 0 
+                    ? ((point.getPredictedPrice() - currentPrice) / currentPrice) * 100 
+                    : 0.0;
+
+            String recommendation = getRecommendation(priceChange, aiResponse.getTrend());
+
+            PricePrediction prediction = PricePrediction.builder()
+                    .cropName(cropName)
+                    .predictionDate(predDate)
+                    .predictedPrice(point.getPredictedPrice())
+                    .currentPrice(currentPrice)
+                    .priceChange(Math.round(priceChange * 100.0) / 100.0)
+                    .confidence(aiResponse.getConfidence())
+                    .recommendation(recommendation)
+                    .modelVersion("v1.0")
+                    .predictionSource("LINEAR_REGRESSION")
+                    .build();
+
+            PricePrediction saved = predictionRepository.save(prediction);
+            dtos.add(convertToDTO(saved));
+        }
+
+        return dtos;
+    }
+
+    /**
+     * Get current market price
+     */
+    private Double getCurrentPrice(String cropName) {
+        List<MandiPrice> todayPrices = mandiPriceRepository
+                .findByCropNameAndPriceDate(cropName, LocalDate.now());
+
+        if (todayPrices.isEmpty()) {
+            todayPrices = mandiPriceRepository.findLatestPricesByCrop(cropName);
+        }
+
+        return todayPrices.stream()
+                .mapToDouble(MandiPrice::getModalPrice)
+                .average()
+                .orElse(0.0);
+    }
+
+    /**
+     * Generate recommendation based on price change
+     */
+    private String getRecommendation(double priceChange, String trend) {
+        if (priceChange > 5 || "UPWARD".equals(trend)) {
+            return "HOLD"; // Price increasing, wait to sell
+        } else if (priceChange < -5 || "DOWNWARD".equals(trend)) {
+            return "SELL"; // Price decreasing, sell now
+        } else {
+            return "MONITOR"; // Stable, keep watching
+        }
+    }
+
+    /**
+     * Generate prediction summary
+     */
+    private PricePredictionSummary generateSummary(String cropName, 
+                                                   List<PricePredictionDTO> predictions, 
+                                                   AIPredictionResponse aiResponse) {
+        if (predictions.isEmpty()) {
+            throw new RuntimeException("No predictions generated");
+        }
+
+        Double currentPrice = getCurrentPrice(cropName);
+        
+        DoubleSummaryStatistics stats = predictions.stream()
+                .mapToDouble(PricePredictionDTO::getPredictedPrice)
+                .summaryStatistics();
+
+        // Find best selling date (highest price)
+        PricePredictionDTO bestDay = predictions.stream()
+                .max(Comparator.comparing(PricePredictionDTO::getPredictedPrice))
+                .orElse(predictions.get(0));
+
+        double potentialProfit = currentPrice > 0 
+                ? ((bestDay.getPredictedPrice() - currentPrice) / currentPrice) * 100 
+                : 0.0;
+
+        String recommendation = potentialProfit > 5 
+                ? "HOLD - Prices expected to rise. Wait for " + bestDay.getPredictionDate() 
+                : potentialProfit < -5 
+                    ? "SELL - Prices expected to fall. Sell within 2-3 days" 
+                    : "MONITOR - Prices stable. Sell based on your convenience";
+
+        String reason = generateReason(aiResponse.getTrend(), potentialProfit);
+
+        return PricePredictionSummary.builder()
+                .cropName(cropName)
+                .currentPrice(currentPrice)
+                .predictions(predictions)
+                .overallTrend(aiResponse.getTrend())
+                .recommendation(recommendation)
+                .reason(reason)
+                .averagePredictedPrice(Math.round(stats.getAverage() * 100.0) / 100.0)
+                .highestPrice(Math.round(stats.getMax() * 100.0) / 100.0)
+                .lowestPrice(Math.round(stats.getMin() * 100.0) / 100.0)
+                .bestSellingDate(bestDay.getPredictionDate())
+                .potentialProfit(Math.round(potentialProfit * 100.0) / 100.0)
+                .build();
+    }
+
+    /**
+     * Generate summary from existing predictions
+     */
+    private PricePredictionSummary generateSummaryFromExisting(String cropName, 
+                                                               List<PricePredictionDTO> predictions) {
+        if (predictions.isEmpty()) {
+            return predictPrices(PricePredictionRequest.builder()
+                    .cropName(cropName)
+                    .days(7)
+                    .build());
+        }
+
+        Double currentPrice = getCurrentPrice(cropName);
+        
+        DoubleSummaryStatistics stats = predictions.stream()
+                .mapToDouble(PricePredictionDTO::getPredictedPrice)
+                .summaryStatistics();
+
+        PricePredictionDTO bestDay = predictions.stream()
+                .max(Comparator.comparing(PricePredictionDTO::getPredictedPrice))
+                .orElse(predictions.get(0));
+
+        double avgChange = predictions.stream()
+                .mapToDouble(PricePredictionDTO::getPriceChange)
+                .average()
+                .orElse(0.0);
+
+        String trend = avgChange > 2 ? "UPWARD" : avgChange < -2 ? "DOWNWARD" : "STABLE";
+
+        double potentialProfit = currentPrice > 0 
+                ? ((bestDay.getPredictedPrice() - currentPrice) / currentPrice) * 100 
+                : 0.0;
+
+        return PricePredictionSummary.builder()
+                .cropName(cropName)
+                .currentPrice(currentPrice)
+                .predictions(predictions)
+                .overallTrend(trend)
+                .recommendation(bestDay.getRecommendation())
+                .reason(generateReason(trend, potentialProfit))
+                .averagePredictedPrice(Math.round(stats.getAverage() * 100.0) / 100.0)
+                .highestPrice(Math.round(stats.getMax() * 100.0) / 100.0)
+                .lowestPrice(Math.round(stats.getMin() * 100.0) / 100.0)
+                .bestSellingDate(bestDay.getPredictionDate())
+                .potentialProfit(Math.round(potentialProfit * 100.0) / 100.0)
+                .build();
+    }
+
+    /**
+     * Generate reason for recommendation
+     */
+    private String generateReason(String trend, double potentialProfit) {
+        if ("UPWARD".equals(trend)) {
+            return String.format("Market trend is upward with potential %.1f%% profit", potentialProfit);
+        } else if ("DOWNWARD".equals(trend)) {
+            return String.format("Market trend is downward, potential %.1f%% loss if you wait", Math.abs(potentialProfit));
+        } else {
+            return "Market is stable. No significant price movement expected";
+        }
+    }
+
+    /**
+     * Generate fallback prediction when AI service fails
+     */
+    private PricePredictionSummary generateFallbackPrediction(PricePredictionRequest request) {
+        List<PriceHistoryDTO> history = getHistoricalPriceData(request.getCropName(), 30);
+        
+        if (history.isEmpty()) {
+            throw new RuntimeException("No data available for prediction");
+        }
+
+        AIPredictionResponse fallback = getFallbackAIResponse(
+                request.getCropName(), 
+                history, 
+                request.getDays() != null ? request.getDays() : 7
+        );
+
+        List<PricePredictionDTO> predictions = savePredictions(request.getCropName(), fallback);
+        return generateSummary(request.getCropName(), predictions, fallback);
+    }
+
+    /**
+     * Convert entity to DTO
+     */
+    private PricePredictionDTO convertToDTO(PricePrediction prediction) {
+        return PricePredictionDTO.builder()
+                .id(prediction.getId())
+                .cropName(prediction.getCropName())
+                .predictionDate(prediction.getPredictionDate().toString())
+                .predictedPrice(prediction.getPredictedPrice())
+                .currentPrice(prediction.getCurrentPrice())
+                .priceChange(prediction.getPriceChange())
+                .confidence(prediction.getConfidence())
+                .recommendation(prediction.getRecommendation())
+                .modelVersion(prediction.getModelVersion())
+                .build();
+    }
+}

@@ -1,0 +1,16 @@
+package com.agri.dto;
+
+import lombok.*;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Builder
+public class MandiComparisonDTO {
+    private String mandiName;
+    private String location;
+    private Double currentPrice;
+    private Double minPrice;
+    private Double maxPrice;
+    private String demand;
+}
